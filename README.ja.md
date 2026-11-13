@@ -80,3 +80,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
   汎用アイコンのままにします。
 - 同時に扱える共有は1つです。
 - 速度の上限はルーター側であり、このアプリではありません。
+
+## ライセンス
+
+MIT。[LICENSE](LICENSE) を参照。

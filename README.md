@@ -79,3 +79,7 @@ from inside another app's picker, which is a poor way to browse a NAS.
 - Thumbnails need the whole image in memory, so files over 32 MB keep their generic icon.
 - One share at a time.
 - Throughput is bounded by the router, not by this app.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
