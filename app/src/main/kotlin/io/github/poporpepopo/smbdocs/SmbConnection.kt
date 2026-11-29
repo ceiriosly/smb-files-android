@@ -93,24 +93,56 @@ object SmbConnection {
      * rebuilt once and [block] is retried, because a stale session is by far the most
      * common failure here and it is invisible until the first call fails.
      */
-    fun <T> withShare(cfg: SmbConfigData, block: (DiskShare) -> T): T =
+    fun <T> withShare(
+        cfg: SmbConfigData,
+        block: (DiskShare) -> T
+    ): T = execute(cfg, true, block)
+
+    fun <T> withShareOnce(
+        cfg: SmbConfigData,
+        block: (DiskShare) -> T
+    ): T = execute(cfg, false, block)
+
+    private fun <T> execute(
+        cfg: SmbConfigData,
+        allowRetry: Boolean,
+        block: (DiskShare) -> T
+    ): T =
         try {
-            executor.submit(Callable { withShareOnIoThread(cfg, block) }).get()
+            executor.submit(
+                Callable {
+                    withShareOnIoThread(cfg, allowRetry, block)
+                }
+            ).get()
         } catch (e: ExecutionException) {
             throw (e.cause as? Exception) ?: e
         }
 
-    private fun <T> withShareOnIoThread(cfg: SmbConfigData, block: (DiskShare) -> T): T {
+    private fun <T> withShareOnIoThread(
+        cfg: SmbConfigData,
+        allowRetry: Boolean,
+        block: (DiskShare) -> T
+    ): T {
         synchronized(lock) {
             val reusable = isUsable() && openedWith == cfg
-            var disk = if (reusable) share!! else connect(cfg)
+            val disk = if (reusable) share!! else connect(cfg)
+
             return try {
                 block(disk)
             } catch (e: Exception) {
                 if (!isRetryable(e)) throw e
-                Log.w(TAG, "retrying after ${e.javaClass.simpleName}: ${e.message}")
-                disk = connect(cfg)
-                block(disk)
+
+                if (!allowRetry) {
+                    closeQuietly()
+                    throw e
+                }
+
+                Log.w(
+                    TAG,
+                    "retrying after ${e.javaClass.simpleName}: ${e.message}"
+                )
+
+                block(connect(cfg))
             }
         }
     }

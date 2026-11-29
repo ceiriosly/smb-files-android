@@ -242,12 +242,16 @@ class SmbDocumentsProvider : DocumentsProvider() {
         signal: android.os.CancellationSignal?,
     ): ParcelFileDescriptor {
         val path = smbPath(documentId)
-        val wantsWrite = mode.contains('w')
 
-        return if (!wantsWrite) {
-            openForRead(documentId, path)
-        } else {
-            openForWrite(documentId, path)
+        return when (mode) {
+            "r" -> openForRead(documentId, path)
+
+            "w", "wt", "wa", "rw", "rwt" ->
+                openForWrite(documentId, path, mode)
+
+            else -> throw IllegalArgumentException(
+                "Unsupported document mode: $mode"
+            )
         }
     }
 
@@ -319,44 +323,173 @@ class SmbDocumentsProvider : DocumentsProvider() {
     }
 
     /**
-     * Writes go to a cache file first and are uploaded when the caller closes the
-     * descriptor. SMB has no way to hand out a writable fd, and buffering locally also
-     * keeps a half-finished upload from truncating the file on the share.
+     * Buffers writes locally before uploading to a unique
+     * staging file on the SMB share.
+     *
+     * The destination is replaced only after the upload
+     * completes and its size has been verified.
+     *
+     * Failed uploads retain their local recovery file.
      */
-    private fun openForWrite(documentId: String, path: String): ParcelFileDescriptor {
+    private fun openForWrite(
+        documentId: String,
+        path: String,
+        mode: String,
+    ): ParcelFileDescriptor {
         val cfg = config()
-        val temp = JFile.createTempFile("upload", null, context!!.cacheDir)
 
-        return ParcelFileDescriptor.open(
-            temp,
-            ParcelFileDescriptor.MODE_READ_WRITE or ParcelFileDescriptor.MODE_TRUNCATE,
-            ioHandler,
-        ) { error ->
-            try {
-                if (error != null) {
-                    Log.w(TAG, "write of $documentId failed locally", error)
-                    return@open
-                }
+        val recoveryDir = JFile(
+            context!!.filesDir,
+            "pending-writes"
+        )
+
+        if (!recoveryDir.isDirectory && !recoveryDir.mkdirs()) {
+            throw IOException("Cannot create pending-writes directory")
+        }
+
+        val temp = JFile.createTempFile(
+            "upload-",
+            ".pending",
+            recoveryDir
+        )
+
+        val preserveExisting = mode == "rw" || mode == "wa"
+
+        try {
+            // Read/write and append modes must preserve existing bytes.
+            if (preserveExisting) {
                 SmbConnection.withShare(cfg) { share ->
                     share.openFile(
                         path,
-                        EnumSet.of(AccessMask.GENERIC_WRITE),
+                        EnumSet.of(AccessMask.GENERIC_READ),
                         null,
                         SMB2ShareAccess.ALL,
-                        SMB2CreateDisposition.FILE_OVERWRITE_IF,
+                        SMB2CreateDisposition.FILE_OPEN,
                         null,
                     ).use { remote ->
-                        remote.outputStream.use { out -> temp.inputStream().use { it.copyTo(out) } }
+                        remote.inputStream.use { input ->
+                            temp.outputStream().use { output ->
+                                input.copyTo(output)
+                            }
+                        }
                     }
                 }
-                notifyChange(parentOf(documentId))
-            } catch (e: Exception) {
-                Log.e(TAG, "upload of $documentId failed", e)
-            } finally {
-                temp.delete()
             }
+
+            val originalDigest =
+                if (preserveExisting) fileDigest(temp) else null
+
+            return ParcelFileDescriptor.open(
+                temp,
+                ParcelFileDescriptor.parseMode(mode),
+                ioHandler,
+            ) { error ->
+
+                try {
+                    if (error != null) {
+                        throw IOException(
+                            "Local document write failed",
+                            error
+                        )
+                    }
+
+                    // Do not upload an unchanged read/write file.
+                    if (originalDigest != null &&
+                        originalDigest.contentEquals(fileDigest(temp))
+                    ) {
+                        temp.delete()
+                        return@open
+                    }
+
+                    val stagingId = childId(
+                        parentOf(documentId),
+                        ".smbdocs-${java.util.UUID.randomUUID()}.upload"
+                    )
+
+                    val stagingPath = smbPath(stagingId)
+                    val expectedSize = temp.length()
+
+                    SmbConnection.withShareOnce(cfg) { share ->
+                        share.openFile(
+                            stagingPath,
+                            EnumSet.of(
+                                AccessMask.GENERIC_WRITE,
+                                AccessMask.GENERIC_READ,
+                                AccessMask.DELETE
+                            ),
+                            null,
+                            SMB2ShareAccess.ALL,
+                            SMB2CreateDisposition.FILE_CREATE,
+                            null,
+                        ).use { remote ->
+
+                            remote.outputStream.use { output ->
+                                temp.inputStream().use { input ->
+                                    input.copyTo(output)
+                                }
+                            }
+
+                            remote.flush()
+
+                            val remoteSize =
+                                remote.fileInformation
+                                    .standardInformation.endOfFile
+
+                            if (remoteSize != expectedSize) {
+                                throw IOException(
+                                    "Upload size mismatch: " +
+                                            "$remoteSize != $expectedSize"
+                                )
+                            }
+
+                            // Replace using one SMB rename operation.
+                            remote.rename(path, true)
+                        }
+                    }
+
+                    Log.i(TAG, "Upload committed: $documentId")
+
+                    if (!temp.delete()) {
+                        Log.w(TAG, "Unable to remove ${temp.name}")
+                    }
+
+                    notifyChange(parentOf(documentId))
+
+                } catch (e: Exception) {
+                    Log.e(
+                        TAG,
+                        "Upload failed for $documentId; " +
+                                "recovery file retained: ${temp.name}",
+                        e
+                    )
+                }
+            }
+
+        } catch (e: Exception) {
+            // Descriptor was never returned to the caller.
+            temp.delete()
+            throw e
         }
     }
+
+    private fun fileDigest(file: JFile): ByteArray {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+
+        file.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+
+            while (true) {
+                val count = input.read(buffer)
+
+                if (count == -1) break
+
+                digest.update(buffer, 0, count)
+            }
+        }
+
+        return digest.digest()
+    }
+
 
     /**
      * DocumentsUI asks for these once a row advertises FLAG_SUPPORTS_THUMBNAIL. Declaring
