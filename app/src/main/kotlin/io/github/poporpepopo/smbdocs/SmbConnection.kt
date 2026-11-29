@@ -17,8 +17,8 @@ import java.util.concurrent.TimeUnit
 
 /**
  * Holds one live DiskShare and hands it out, reconnecting when the router has dropped the
- * session. Consumer-grade SMB servers idle out aggressively, so every call goes through
- * [withShare], which retries once on a connection-level failure.
+ * session. Read operations may use [withShare] to retry once; mutating operations must
+ * use [withShareOnce] so an operation with an uncertain outcome is not replayed.
  */
 object SmbConnection {
     private const val TAG = "SmbConnection"
@@ -89,15 +89,15 @@ object SmbConnection {
     }
 
     /**
-     * Runs [block] against a live share. On a connection-level error the connection is
-     * rebuilt once and [block] is retried, because a stale session is by far the most
-     * common failure here and it is invisible until the first call fails.
+     * Runs a retry-safe [block] against a live share. An IOException or SMBJ exception
+     * can trigger one reconnect and replay. Do not use this for remote mutations.
      */
     fun <T> withShare(
         cfg: SmbConfigData,
         block: (DiskShare) -> T
     ): T = execute(cfg, true, block)
 
+    /** Runs [block] at most once, including when its remote outcome is uncertain. */
     fun <T> withShareOnce(
         cfg: SmbConfigData,
         block: (DiskShare) -> T

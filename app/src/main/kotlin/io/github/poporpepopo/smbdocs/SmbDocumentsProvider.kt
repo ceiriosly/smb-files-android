@@ -117,6 +117,12 @@ class SmbDocumentsProvider : DocumentsProvider() {
         return SmbConnection.withShare(cfg, block)
     }
 
+    private fun <T> withShareOnce(block: (DiskShare) -> T): T {
+        val cfg = config()
+        if (!cfg.isComplete) throw FileNotFoundException("SMB connection is not configured")
+        return SmbConnection.withShareOnce(cfg, block)
+    }
+
     // ---- roots --------------------------------------------------------------------
 
     override fun queryRoots(projection: Array<out String>?): Cursor {
@@ -337,13 +343,14 @@ class SmbDocumentsProvider : DocumentsProvider() {
         mode: String,
     ): ParcelFileDescriptor {
         val cfg = config()
+        if (!cfg.isComplete) throw FileNotFoundException("SMB connection is not configured")
 
         val recoveryDir = JFile(
             context!!.filesDir,
             "pending-writes"
         )
 
-        if (!recoveryDir.isDirectory && !recoveryDir.mkdirs()) {
+        if (!recoveryDir.isDirectory && !recoveryDir.mkdirs() && !recoveryDir.isDirectory) {
             throw IOException("Cannot create pending-writes directory")
         }
 
@@ -384,6 +391,7 @@ class SmbDocumentsProvider : DocumentsProvider() {
                 ParcelFileDescriptor.parseMode(mode),
                 ioHandler,
             ) { error ->
+                var renameAcknowledged = false
 
                 try {
                     if (error != null) {
@@ -397,7 +405,7 @@ class SmbDocumentsProvider : DocumentsProvider() {
                     if (originalDigest != null &&
                         originalDigest.contentEquals(fileDigest(temp))
                     ) {
-                        temp.delete()
+                        if (!temp.delete()) Log.w(TAG, "Unable to remove ${temp.name}")
                         return@open
                     }
 
@@ -444,6 +452,7 @@ class SmbDocumentsProvider : DocumentsProvider() {
 
                             // Replace using one SMB rename operation.
                             remote.rename(path, true)
+                            renameAcknowledged = true
                         }
                     }
 
@@ -453,15 +462,26 @@ class SmbDocumentsProvider : DocumentsProvider() {
                         Log.w(TAG, "Unable to remove ${temp.name}")
                     }
 
-                    notifyChange(parentOf(documentId))
-
                 } catch (e: Exception) {
+                    val outcome = if (renameAcknowledged) {
+                        "Replacement acknowledged but subsequent operation failed"
+                    } else {
+                        "Upload failed or outcome unconfirmed"
+                    }
                     Log.e(
                         TAG,
-                        "Upload failed for $documentId; " +
+                        "$outcome for $documentId; " +
                                 "recovery file retained: ${temp.name}",
                         e
                     )
+                }
+
+                if (renameAcknowledged) {
+                    try {
+                        notifyChange(parentOf(documentId))
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Replacement acknowledged; notification failed for $documentId", e)
+                    }
                 }
             }
 
@@ -563,7 +583,7 @@ class SmbDocumentsProvider : DocumentsProvider() {
         val newId = childId(parentDocumentId, displayName)
         val path = smbPath(newId)
         try {
-            withShare { share ->
+            withShareOnce { share ->
                 if (mimeType == Document.MIME_TYPE_DIR) {
                     share.mkdir(path)
                 } else {
@@ -587,7 +607,7 @@ class SmbDocumentsProvider : DocumentsProvider() {
     override fun deleteDocument(documentId: String) {
         val path = smbPath(documentId)
         try {
-            withShare { share ->
+            withShareOnce { share ->
                 if (share.folderExists(path)) share.rmdir(path, true) else share.rm(path)
             }
         } catch (e: Exception) {
@@ -601,7 +621,7 @@ class SmbDocumentsProvider : DocumentsProvider() {
         val newId = childId(parent, displayName)
         val target = smbPath(newId)
         try {
-            withShare { share ->
+            withShareOnce { share ->
                 val src = smbPath(documentId)
                 if (share.folderExists(src)) {
                     share.openDirectory(
